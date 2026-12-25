@@ -36,6 +36,12 @@
 .. automodule:: megaradrp.processing.pixmask
    :members:
 
+:mod:`megaradrp.processing.cosmicrays` --- Mean without cosmic rays
+-------------------------------------------------------------------
+
+.. automodule:: megaradrp.processing.cosmicrays
+   :members:
+
 :mod:`megaradrp.processing.nonlinearity` --- Non-linearity of the detector
 --------------------------------------------------------------------------
 

@@ -1,0 +1,129 @@
+import numpy
+import pytest
+
+from megaradrp.processing.cosmicrays import CosmicRayMean, find_cosmic_rays, row_scales
+
+GAINS = (1.76, 1.63)
+SHAPE = (60, 400)
+CENTERS = (15, 21, 45)
+
+
+def make_images(nimages=3, levels=(1000.0, 50.0, 20000.0), factors=None, shifts=None, line=0.0, line_factors=None):
+    """Images in electrons of three fibers with a continuum and a line, with noise"""
+    rng = numpy.random.default_rng(1234)
+    rows, cols = numpy.mgrid[: SHAPE[0], : SHAPE[1]]
+    images = []
+    for idx in range(nimages):
+        factor = factors[idx] if factors is not None else numpy.ones(3)
+        shift = shifts[idx] if shifts is not None else 0.0
+        line_level = line * (line_factors[idx] if line_factors is not None else 1.0)
+        image = numpy.zeros(SHAPE)
+        for center, level, scale in zip(CENTERS, levels, factor):
+            spectrum = level * scale + line_level * numpy.exp(-0.5 * ((cols - 200 - shift) / 1.53) ** 2)
+            image += numpy.exp(-0.5 * ((rows - center) / 1.2) ** 2) * spectrum
+        images.append(rng.poisson(image) + rng.normal(0, 3.4, SHAPE))
+    return numpy.stack(images).astype("float32")
+
+
+def adu(images):
+    gain = numpy.repeat(GAINS, SHAPE[0] // 2)[:, numpy.newaxis]
+    return [image / gain for image in images]
+
+
+def masks_of(images):
+    return find_cosmic_rays(images / row_scales(images))
+
+
+def test_no_cosmic_rays():
+    images = make_images()
+    assert masks_of(images).sum() <= 1
+    combine = CosmicRayMean(*GAINS)
+    result = combine(adu(images))
+    assert result[0] == pytest.approx(numpy.mean(adu(images), axis=0), rel=1e-3, abs=0.5)
+    assert sum(combine.counts) <= 1
+
+
+@pytest.mark.parametrize("nimages", [2, 3, 4, 6])
+def test_cosmic_rays(nimages):
+    """They are removed in the background and in the fibers, also in the same pixel of two of three images"""
+    images = make_images(nimages)
+    expected = numpy.mean(adu(images), axis=0)
+    images[0, 5:8, 50:53] += 3000
+    images[1, 14:17, 100:102] += 5000
+    images[0, 44:46, 300:304] += 40000
+    if nimages > 2:
+        images[1, 5:8, 51:54] += 2000
+    combine = CosmicRayMean(*GAINS)
+    mean, _, number = combine(adu(images))
+    noise = numpy.sqrt(numpy.clip(expected, 0, None) + 3.4**2)
+    assert numpy.all(numpy.abs(mean - expected) < 6 * noise)
+    assert number[6, 50] == nimages - 1
+    assert number[15, 100] == nimages - 1
+    assert number[44, 301] == nimages - 1
+    if nimages > 2:
+        assert number[6, 51] == nimages - 2
+        # the value comes from only one image
+        assert combine.repaired[6, 51] == (nimages == 3)
+        assert not combine.repaired[15, 100]
+
+
+def test_changes_of_flux():
+    """The changes of the flux of each fiber between the images are not cosmic rays"""
+    factors = [(1.0, 1.0, 1.0), (0.5, 1.5, 0.6), (1.6, 0.8, 1.7)]
+    images = make_images(factors=factors)
+    assert masks_of(images).sum() <= 1
+    # a cosmic ray over the changes. The pixel of the mean has the level of the three images
+    expected = numpy.mean(images, axis=0)
+    images[0, 45, 100] += 30000
+    combine = CosmicRayMean(*GAINS)
+    mean = combine(adu(images))[0]
+    assert combine.counts[0] >= 1
+    assert mean[45, 100] * GAINS[1] == pytest.approx(expected[45, 100], rel=0.05)
+
+
+def test_changes_of_a_line():
+    """A line that changes more than the continuum, or that moves"""
+    images = make_images(levels=(100, 50, 200), line=3000.0, line_factors=[1.0, 1.1, 1.6])
+    assert masks_of(images).sum() <= 1
+    images = make_images(levels=(100, 50, 200), line=30000.0, shifts=[0.0, 0.1, 0.25])
+    assert masks_of(images).sum() <= 1
+    # but a cosmic ray in the line is found
+    images[1, 45, 200:202] += 40000
+    assert masks_of(images)[1, 45, 200:202].all()
+
+
+def test_saturated():
+    """The pixels saturated by a cosmic ray are not used, those of a source are saturated"""
+    images = make_images()
+    images[0, 5, 50] = 60000 * GAINS[0]
+    images[:, 45, 300] = 60000 * GAINS[1]
+    combine = CosmicRayMean(*GAINS)
+    combine(adu(images))
+    assert numpy.argwhere(combine.saturated).tolist() == [[45, 300]]
+
+
+def test_noise():
+    """The noise is the one of the mean"""
+    images = make_images(levels=(0, 0, 0))
+    mean = CosmicRayMean(1.0, 1.0)(list(images))[0]
+    assert mean.std() == pytest.approx(3.4 / numpy.sqrt(3), rel=0.03)
+    assert numpy.median(images, axis=0).std() > 1.1 * mean.std()
+
+
+def test_one_image():
+    (image,) = make_images(1)
+    image[5, 50] = 5000
+    combine = CosmicRayMean(*GAINS)
+    result = combine(adu([image]))
+    assert result[0] == pytest.approx(adu([image])[0], rel=1e-5)
+    assert combine.counts == [0]
+    assert not combine.repaired.any()
+
+
+def test_blocks(monkeypatch):
+    """The result does not depend on the size of the blocks"""
+    images = make_images()
+    images[0, 28:32, 50:53] += 3000
+    expected = CosmicRayMean(*GAINS)(adu(images))
+    monkeypatch.setattr("megaradrp.processing.cosmicrays.BLOCK_ROWS", 30)
+    assert numpy.array_equal(CosmicRayMean(*GAINS)(adu(images)), expected)

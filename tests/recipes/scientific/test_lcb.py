@@ -250,6 +250,45 @@ def test_base_run_saturation(monkeypatch, method, expected):
     assert reduced2d[0].header["SATNPIX"] == len(expected)
 
 
+class OpenFrame:
+    """A frame of the observation result"""
+
+    def __init__(self, hdul):
+        self.hdul = hdul
+
+    def open(self):
+        return self.hdul
+
+
+def test_base_run_meancr_auto(monkeypatch, caplog):
+    """The cosmic rays of each image are not in the mean, and are recorded"""
+    recipe = LCBImageRecipe()
+    # a pixel with a cosmic ray in an image, that saturates, and other in two images
+    frames = [make_frame(), make_frame([(2, 3), (7, 1)]), make_frame([(2, 3)])]
+    images = []
+
+    def reduction_1d(img, *args, offset):
+        images.append(img)
+        return empty_rss()
+
+    monkeypatch.setattr(recipe, "init_filters", lambda rinput, conf: [IDENTITY, IDENTITY])
+    monkeypatch.setattr(recipe, "run_reduction_1d", reduction_1d)
+    monkeypatch.setattr(recipe, "save_intermediate_img", lambda img, name: None)
+
+    rinput = make_base_input(method="meancr_auto")
+    rinput.obresult.frames = [OpenFrame(frame) for frame in frames]
+    with caplog.at_level(logging.INFO):
+        reduced2d, _ = recipe.base_run(rinput)
+    (img,) = images
+    assert img[0].data == pytest.approx(numpy.ones((10, 10)), rel=1e-4)
+    # only the value of an image is left in the pixel (2, 3), nothing saturated is used
+    assert numpy.argwhere(img["PIXMASK"].data).tolist() == [[2, 3]]
+    assert img["PIXMASK"].data[2, 3] == DQFlag.COSMIC
+    assert reduced2d[0].header["SATNPIX"] == 0
+    assert "Pixels with cosmic rays in each image: 0, 2, 1" in str(reduced2d[0].header["HISTORY"])
+    assert "not used in the mean: 0, 2, 1" in caplog.text
+
+
 @pytest.mark.parametrize("offset, expected", [([0.0], 1), ([-4.0], 0)])
 def test_base_run_nonlinearity(monkeypatch, caplog, offset, expected):
     """The loss of flux is estimated in the image that is extracted, with the offset of the traces"""

@@ -56,7 +56,9 @@ class LCBStandardRecipe(ImageRecipe):
     bias, dark current (if `master_dark` is not None) and
     slit-flat (if `master_slitflat` is not None).
 
-    Images thus corrected are then stacked using the median.
+    Images thus corrected are then stacked using the median (`method`). With
+    ``meancr_auto`` they are stacked using the mean, without the cosmic rays of
+    each image (see :mod:`megaradrp.processing.cosmicrays`).
     The result of the combination is saved as an intermediate result, named
     'reduced_image.fits'. This combined image is also returned in the field
     `reduced_image` of the recipe result.
